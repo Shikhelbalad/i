@@ -510,8 +510,9 @@
             <input type="text" id="companyNameInput" placeholder="مثال: مركز اتصالات مطعم نجف" />
           </div>
           <div class="field">
-            <label for="settingsApiKeyInput">🔑 مفتاح Gemini API الافتراضي:</label>
-            <input type="password" id="settingsApiKeyInput" placeholder="AIza..." autocomplete="off" />
+            <label for="settingsApiKeyInput">🔑 مفتاح Gemini المشترك:</label>
+            <input type="password" id="settingsApiKeyInput" placeholder="مفتاح Gemini المشترك" autocomplete="off" />
+            <small style="display:block; margin-top:6px; color:#94a3b8;">المفتاح محفوظ على الخادم ولا يظهر للزوار، لكن أي شخص معه الرابط يمكنه استخدام رصيده.</small>
           </div>
         </div>
         <button type="button" class="btn btn-primary" id="saveSettingsBtn">💾 حفظ الإعدادات</button>
@@ -617,6 +618,7 @@
     const WEEKS_LIST = ["الأسبوع الأول", "الأسبوع الثاني", "الأسبوع الثالث", "الأسبوع الرابع", "الأسبوع الخامس"];
     const REQUEST_TIMEOUT_MS = 60000;
     const DB_KEY = "elshamaa_qa_db_v2";
+    const CLOUD_FUNCTION_URL = "https://us-central1-wahta-5ab2e.cloudfunctions.net/api";
     let cloudSheetRef = null;
     try {
       const firebaseApp = firebase.initializeApp({
@@ -637,6 +639,7 @@
     let cloudSaveQueued = false;
     let cloudConflictDetected = false;
     let cloudLastSavedSnapshot = "";
+    let sharedGeminiKeyConfigured = false;
 
     function safeStorageGet(key) { try { return window.localStorage.getItem(key); } catch (e) { return null; } }
     function safeStorageSet(key, val) { try { window.localStorage.setItem(key, val); } catch (e) {} }
@@ -718,6 +721,78 @@
       if (!badge) return;
       badge.textContent = `☁️ ${message}`;
       badge.className = "pill " + (kind === "error" ? "pill-red" : kind === "success" ? "pill-green" : "pill-cyan");
+    }
+
+    async function callCloudFunction(action, payload, signal) {
+      const requestController = signal ? null : new AbortController();
+      const requestSignal = signal || requestController.signal;
+      const timeoutId = requestController
+        ? window.setTimeout(() => requestController.abort(), 30000)
+        : null;
+      let response;
+      try {
+        response = await fetch(CLOUD_FUNCTION_URL, {
+          method: "POST",
+          signal: requestSignal,
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ ...(payload || {}), action })
+        });
+      } catch (error) {
+        if (error.name === "AbortError") throw new Error("انتهت مهلة الاتصال بخادم Gemini.");
+        throw new Error("خدمة Gemini المشتركة لم تُنشر بعد أو تعذر الاتصال بها.");
+      } finally {
+        if (timeoutId) window.clearTimeout(timeoutId);
+      }
+
+      let result;
+      try {
+        result = await response.json();
+      } catch (error) {
+        throw new Error(`رد خادم Gemini غير صالح (HTTP ${response.status}).`);
+      }
+      if (!response.ok) {
+        const requestError = new Error(result.error || `فشل طلب Gemini (HTTP ${response.status}).`);
+        requestError.status = response.status;
+        throw requestError;
+      }
+      return result;
+    }
+
+    async function loadSharedGeminiKeyStatus() {
+      const settingsApiKeyInput = document.getElementById("settingsApiKeyInput");
+      const savedLocalKey = (db.settings && db.settings.apiKey) || safeStorageGet("elshamaa_gemini_key") || "";
+      try {
+        const result = await callCloudFunction("keyStatus");
+        sharedGeminiKeyConfigured = Boolean(result.keyConfigured);
+        if (!sharedGeminiKeyConfigured && savedLocalKey) {
+          try {
+            await callCloudFunction("setKey", { apiKey: savedLocalKey });
+            sharedGeminiKeyConfigured = true;
+          } catch (error) {
+            if (error.status === 409) {
+              sharedGeminiKeyConfigured = true;
+            } else {
+              console.warn("Could not migrate the saved Gemini key:", error.message);
+            }
+          }
+        }
+      } catch (error) {
+        sharedGeminiKeyConfigured = false;
+        console.warn("Shared Gemini service is unavailable:", error.message);
+      }
+      apiKeyInput.value = "";
+      apiKeyInput.placeholder = sharedGeminiKeyConfigured
+        ? "مفتاح Gemini المشترك محفوظ على الخادم"
+        : "أدخل المفتاح المشترك من الإعدادات";
+      settingsApiKeyInput.value = sharedGeminiKeyConfigured ? "" : savedLocalKey;
+      settingsApiKeyInput.placeholder = sharedGeminiKeyConfigured
+        ? "المفتاح محفوظ على الخادم؛ لا يظهر هنا"
+        : "أدخل المفتاح المشترك مرة واحدة";
+      if (sharedGeminiKeyConfigured) {
+        delete db.settings.apiKey;
+        safeStorageRemove("elshamaa_gemini_key");
+        saveDB(false);
+      }
     }
 
     function scheduleCloudDatabaseSave() {
@@ -984,8 +1059,7 @@
 
     function init() {
       normalizeOrderStepScores();
-      apiKeyInput.value = db.settings.apiKey || "";
-      document.getElementById("settingsApiKeyInput").value = db.settings.apiKey || "";
+      apiKeyInput.value = "";
       document.getElementById("companyNameInput").value = db.settings.companyName || "";
       document.getElementById("headerBrandTitle").textContent = db.settings.companyName || "ELSHAMAA QA AI";
 
@@ -1333,17 +1407,13 @@
     }
 
     async function analyzeCurrentAudio() {
-      const apiKey = apiKeyInput.value.trim();
       const sheet = getCurrentSheet();
       if (!sheet) return showStatus("أضف موظفاً أولاً.", "error");
-      if (!apiKey) return showStatus("من فضلك حط مفتاح Gemini API الأول.", "error");
+      if (!sharedGeminiKeyConfigured) return showStatus("مفتاح Gemini المشترك غير مضبوط على الخادم.", "error");
       if (!state.selectedFile) return showStatus("من فضلك اختار ملف المكالمة.", "error");
 
       const sizeMB = state.selectedFile.size / (1024 * 1024);
       if (sizeMB > 18) return showStatus(`حجم الملف (${sizeMB.toFixed(1)} ميجا) كبير على الرفع المباشر، يفضل أقل من 18 ميجا.`, "error");
-
-      db.settings.apiKey = apiKey;
-      saveDB();
 
       state.userCancelled = false;
       analyzeBtn.disabled = true;
@@ -1356,7 +1426,7 @@
         const prompt = buildEgyptianPrompt(state.callDurationSec);
 
         const chosenMode = modelSelect.value;
-        const { evaluation, modelUsed } = await callGeminiModel(apiKey, chosenMode, prompt, mimeType, base64Audio);
+        const { evaluation, modelUsed } = await callGeminiModel(chosenMode, prompt, mimeType, base64Audio);
 
         stopTimer();
 
@@ -1417,7 +1487,7 @@
       }
     }
 
-    async function callGeminiModel(apiKey, model, prompt, mimeType, base64Audio) {
+    async function callGeminiModel(model, prompt, mimeType, base64Audio) {
       const currentModel = model || "gemini-3-flash-preview";
       const candidates = [currentModel];
       let lastError = null;
@@ -1436,26 +1506,22 @@
           }, REQUEST_TIMEOUT_MS);
 
           try {
-            const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${currentModel}:generateContent?key=${apiKey}`;
-            const response = await fetch(endpoint, {
+            const response = await fetch(CLOUD_FUNCTION_URL, {
               method: "POST",
               signal: controller.signal,
               headers: { "Content-Type": "application/json" },
               body: JSON.stringify({
-                contents: [{ role: "user", parts: [{ text: prompt }, { inlineData: { mimeType, data: base64Audio } }] }],
-                generationConfig: {
-                  responseMimeType: "application/json",
-                  temperature: 0,
-                  topP: 0,
-                  topK: 1,
-                  candidateCount: 1
-                }
+                action: "generate",
+                model: currentModel,
+                prompt,
+                mimeType,
+                audioBase64: base64Audio
               })
             });
             const data = await response.json();
 
             if (!response.ok) {
-              const message = data.error?.message || `HTTP ${response.status}`;
+              const message = (typeof data.error === "string" ? data.error : data.error?.message) || `HTTP ${response.status}`;
               lastError = new Error(`${currentModel}: ${message}`);
 
               if (response.status === 400 && /API key/i.test(message)) {
@@ -1833,7 +1899,6 @@
     function bindEvents() {
       document.querySelectorAll(".nav-tab").forEach(tab => tab.addEventListener("click", () => switchTab(tab.dataset.tab)));
 
-      apiKeyInput.addEventListener("input", () => { db.settings.apiKey = apiKeyInput.value.trim(); saveDB(); });
       sheetEmpSelect.addEventListener("change", (e) => { state.activeEmpId = e.target.value; state.activeSlotIdx = 0; renderActiveSheet(); });
       sheetMonthInput.addEventListener("change", (e) => { state.activeMonth = e.target.value || currentMonthStr; state.activeSlotIdx = 0; renderActiveSheet(); });
       sheetWeekSelect.addEventListener("change", (e) => { state.activeWeek = e.target.value; state.activeSlotIdx = 0; renderActiveSheet(); });
@@ -1943,13 +2008,36 @@
         if (state.profileEmpId && state.editingEmpId === state.profileEmpId) openEmployeeProfile(state.profileEmpId);
       });
 
-      document.getElementById("saveSettingsBtn").addEventListener("click", () => {
+      document.getElementById("saveSettingsBtn").addEventListener("click", async () => {
         db.settings.companyName = document.getElementById("companyNameInput").value.trim() || "ELSHAMAA QA AI";
         db.settings.updatedAt = new Date().toISOString();
-        const k = document.getElementById("settingsApiKeyInput").value.trim();
-        if (k) { db.settings.apiKey = k; apiKeyInput.value = k; }
         saveDB();
         document.getElementById("headerBrandTitle").textContent = db.settings.companyName;
+        const keyInput = document.getElementById("settingsApiKeyInput");
+        const key = keyInput.value.trim();
+        if (key) {
+          try {
+            await callCloudFunction("setKey", { apiKey: key });
+            sharedGeminiKeyConfigured = true;
+            delete db.settings.apiKey;
+            safeStorageRemove("elshamaa_gemini_key");
+            saveDB(false);
+            apiKeyInput.value = "";
+            apiKeyInput.placeholder = "مفتاح Gemini المشترك محفوظ على الخادم";
+            keyInput.value = "";
+            keyInput.placeholder = "المفتاح محفوظ على الخادم؛ لا يظهر هنا";
+            alert("تم حفظ مفتاح Gemini المشترك على الخادم. لن يظهر المفتاح للزوار، لكن يمكنهم استخدام رصيده.");
+            return;
+          } catch (error) {
+            if (error.status === 409) {
+              sharedGeminiKeyConfigured = true;
+              keyInput.value = "";
+              keyInput.placeholder = "المفتاح مضبوط بالفعل؛ لا يمكن تغييره من الموقع العام";
+            }
+            alert("تعذر حفظ مفتاح Gemini المشترك: " + error.message);
+            return;
+          }
+        }
         alert("تم حفظ الإعدادات بنجاح!");
       });
 
@@ -1967,11 +2055,7 @@
             if (!Array.isArray(parsed.employees) || !Array.isArray(parsed.sheets)) throw new Error("ملف غير صالح");
             db = parsed;
             saveDB();
-            initializeCloudDatabase().then(init).catch(error => {
-              console.error("Application initialization failed:", error);
-              setCloudSyncStatus("تعذر تحميل بيانات السحابة", "error");
-              init();
-            });
+            init();
             alert("تم استرجاع النسخة الاحتياطية بنجاح!");
           } catch (err) { alert("فشل استرجاع الملف: " + err.message); }
         };
@@ -2055,7 +2139,14 @@
       return String(str || "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
     }
 
-    init();
+    initializeCloudDatabase().then(() => {
+      init();
+      return loadSharedGeminiKeyStatus();
+    }).catch(error => {
+      console.error("Application initialization failed:", error);
+      setCloudSyncStatus("تعذر تحميل بيانات السحابة", "error");
+      init();
+    });
   </script>
 </body>
 </html>
